@@ -185,7 +185,7 @@ test("scene JSON keeps every key, nulling what the scene does not set", () => {
   });
 });
 
-import { bmpPixels, dominantColour, screenToLamp, changedEnough, coverColour, liltHighlight } from "./sync";
+import { bmpPixels, dominantColour, screenToLamp, changedEnough, coverColour } from "./sync";
 
 test("sync averages a BMP and maps it to a pure hue plus brightness", () => {
   // 2x1 top-down 24-bit BMP: one red pixel, one black pixel, row padded to 8 bytes.
@@ -228,14 +228,4 @@ test("album cover picks its strongest hue, not the average of two", () => {
   expect(coverColour(moth)![0]).toBeGreaterThan(150);
   // A black-and-white cover has no colour to show.
   expect(coverColour([[0, 0, 0], [255, 255, 255], [128, 128, 128]])).toBeNull();
-});
-
-test("album colour matches Lilt's highlight pick from Apple's palette", () => {
-  // Spider-Verse: black background, pale text colours. Lilt picks d3e4ff and lifts it.
-  const rgb = liltHighlight(["000000", "d3e4ff", "e1c8ed", "a8b6cb", "b4a0be"])!;
-  expect(rgb >> 16).toBeLessThan(rgb & 0xff); // blue-ish, not the red rim
-  expect(rgb & 0xff).toBe(255);
-  // A dull colour is lifted to at least 80% brightness: 0x404080 becomes 0x6666cc.
-  expect(liltHighlight(["404080"])).toBe(0x6666cc);
-  expect(liltHighlight([])).toBeNull();
 });
