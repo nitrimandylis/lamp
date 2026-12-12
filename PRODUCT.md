@@ -75,7 +75,10 @@ exactly as it was on exit. Nothing runs when nobody asked.
 `lamp sync album` (2026-12-12) is the same contract with a different colour
 source: the cover of whatever is playing, one packet per track change. Cider
 first (its local API, `$JUKEBOX_CIDER_TOKEN`) when it is running, Music.app over
-AppleScript otherwise, the same rule juke uses. Pixels are grouped by hue and the heaviest group wins,
+AppleScript otherwise, the same rule juke uses. On Cider the colour is Lilt's
+highlight, not the pixels: Apple's catalog palette (bgColor, textColor1-4) through
+Cider's amapi proxy, picked with Lilt's AlbumPalette rule, so lamp and lyrics show
+the same colour. Pixels are the fallback when Apple has no palette. Pixels are grouped by hue and the heaviest group wins,
 so a red-and-blue cover lights red, not purple. Black-and-white covers fall
 back to 2700K, judged by the share of clearly coloured pixels, not an average,
 so a small red subject on black still lights red. Brightness is never touched.

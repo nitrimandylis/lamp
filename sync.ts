@@ -284,7 +284,7 @@ const CIDER = "http://127.0.0.1:10767/api";
  * Null when Cider is closed or the token is missing, so Music.app is used instead.
  * Throws on a rejected token, because silently falling back would hide it.
  */
-async function ciderNowPlaying(token: string | undefined): Promise<{ track: string; artUrl: string } | null> {
+async function ciderNowPlaying(token: string | undefined): Promise<{ track: string; artUrl: string; catalogId: string } | null> {
   if (!token) return null;
   const headers = { apptoken: token };
   let state: Response;
@@ -297,15 +297,79 @@ async function ciderNowPlaying(token: string | undefined): Promise<{ track: stri
     throw new Error("Cider rejected $JUKEBOX_CIDER_TOKEN. Make a new one in Cider > Settings > Connectivity");
   }
   const playing = ((await state.json()) as { data?: { state?: string } }).data?.state === "playing";
-  if (!playing) return { track: "", artUrl: "" };
+  if (!playing) return { track: "", artUrl: "", catalogId: "" };
 
   const now = (await (await fetch(`${CIDER}/v1/playback/now-playing`, { headers })).json()) as {
-    info?: { playParams?: { id?: string }; artwork?: { url?: string } };
+    info?: { playParams?: { id?: string; catalogId?: string }; artwork?: { url?: string } };
   };
   const track = now.info?.playParams?.id ?? "";
   // Apple serves any size: ask for a tiny one instead of the 600px default.
   const artUrl = (now.info?.artwork?.url ?? "").replace("{w}x{h}", "64x64").replace(/\d+x\d+bb/, "64x64bb");
-  return { track, artUrl };
+  return { track, artUrl, catalogId: now.info?.playParams?.catalogId ?? "" };
+}
+
+/** sRGB 0-255 to hue 0-360, saturation and value 0-1. */
+function rgbToHsv([r, g, b]: Rgb): [number, number, number] {
+  const max = Math.max(r, g, b);
+  const min = Math.min(r, g, b);
+  const { hue } = hueAndVividness([r, g, b]);
+  return [hue, max === 0 ? 0 : (max - min) / max, max / 255];
+}
+
+function hsvToRgb(h: number, sat: number, val: number): Rgb {
+  const c = val * sat;
+  const x = c * (1 - Math.abs(((h / 60) % 2) - 1));
+  const m = val - c;
+  let rgb: Rgb;
+  if (h < 60) rgb = [c, x, 0];
+  else if (h < 120) rgb = [x, c, 0];
+  else if (h < 180) rgb = [0, c, x];
+  else if (h < 240) rgb = [0, x, c];
+  else if (h < 300) rgb = [x, 0, c];
+  else rgb = [c, 0, x];
+  return [(rgb[0] + m) * 255, (rgb[1] + m) * 255, (rgb[2] + m) * 255];
+}
+
+/**
+ * Lilt's highlight colour, so the lamp matches the lyrics on screen. Same rule as
+ * AlbumPalette in lilt/Sources/Lilt/Theme.swift: the most vivid of Apple's swatches
+ * (saturation x brightness), saturation capped at 0.85, brightness at least 0.8.
+ * Keep the two in step if either changes.
+ */
+export function liltHighlight(hexes: string[]): number | null {
+  let best: [number, number, number] | null = null;
+  for (const hex of hexes) {
+    if (!/^[0-9a-f]{6}$/i.test(hex)) continue;
+    const n = parseInt(hex, 16);
+    const hsv = rgbToHsv([n >> 16, (n >> 8) & 0xff, n & 0xff]);
+    if (!best || hsv[1] * hsv[2] > best[1] * best[2]) best = hsv;
+  }
+  if (!best) return null;
+  const [r, g, b] = hsvToRgb(best[0], Math.min(best[1], 0.85), Math.max(best[2], 0.8)).map(Math.round) as Rgb;
+  return Math.max(1, (r << 16) | (g << 8) | b);
+}
+
+let storefront = "";
+
+/** Apple's palette for a catalog song (bgColor, textColor1-4), through Cider's Apple Music proxy. */
+async function applePalette(token: string, catalogId: string): Promise<string[]> {
+  const amapi = async (path: string) => {
+    const res = await fetch(`${CIDER}/v1/amapi/run-v3`, {
+      method: "POST",
+      headers: { apptoken: token, "content-type": "application/json" },
+      body: JSON.stringify({ path }),
+      signal: AbortSignal.timeout(5000),
+    });
+    return ((await res.json()) as { data?: { data?: any[] } }).data?.data?.[0];
+  };
+  try {
+    if (!storefront) storefront = (await amapi("/v1/me/storefront"))?.id ?? "us";
+    const artwork = (await amapi(`/v1/catalog/${storefront}/songs/${catalogId}`))?.attributes?.artwork ?? {};
+    const keys = ["bgColor", "textColor1", "textColor2", "textColor3", "textColor4"];
+    return keys.map((k) => artwork[k]).filter((v): v is string => typeof v === "string");
+  } catch {
+    return [];
+  }
 }
 
 /** Download a cover URL and shrink it, or null if it will not load. */
@@ -340,9 +404,15 @@ export async function syncAlbum(dev: Device): Promise<void> {
     // Paused or stopped: keep the last colour rather than flickering back and forth.
     if (track !== "" && track !== lastTrack) {
       try {
-        const pixels = cider ? await urlPixels(cider.artUrl, dir) : coverPixels(dir);
+        // Lilt's colour first, so lamp and lyrics agree. The cover's pixels only
+        // when Apple has no palette (Music.app, or a song not in the catalog).
+        const palette = cider && cider.catalogId ? await applePalette(token!, cider.catalogId) : [];
+        const lilt = liltHighlight(palette);
+        const pixels = lilt ? null : cider ? await urlPixels(cider.artUrl, dir) : coverPixels(dir);
         const colour = pixels ? coverColour(pixels) : null;
-        if (colour) {
+        if (lilt) {
+          await dev.call("set_rgb", [lilt, "smooth", ALBUM_FADE_MS]);
+        } else if (colour) {
           await dev.call("set_rgb", [screenToLamp(colour).rgb, "smooth", ALBUM_FADE_MS]);
         } else {
           await dev.call("set_ct_abx", [2700, "smooth", ALBUM_FADE_MS]); // grey or missing cover: warm white
