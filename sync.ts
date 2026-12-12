@@ -188,12 +188,16 @@ export async function sync(dev: Device, display: number | undefined): Promise<vo
   await restore(dev, before);
 }
 
-// ---- lamp sync album: follow the album cover of what Music.app is playing ----
+// ---- lamp sync album: follow the album cover of what Cider or Music.app is playing ----
 
 const ALBUM_POLL_MS = 2000; // a song lasts minutes, so checking every 2 s is plenty
 const ALBUM_FADE_MS = 1500; // a slow fade feels like a scene change, not a flash
 const HUE_BINS = 12; // 30 degrees each: red, orange, yellow, ... wide enough to group shades
-const MIN_VIVID = 0.03; // measured: a b&w cover scored 0.001, a dark blue one 0.067
+const VIVID_PIXEL = 0.25; // a pixel this vivid is clearly coloured, not grey
+// Share of clearly coloured pixels below which a cover counts as black and white.
+// Measured: a b&w cover 0%, a small red moth on black 3.8%, a dark blue cover 6.5%.
+// An average would fail the moth: the black background drowns it.
+const MIN_COLOURED_SHARE = 0.01;
 
 /** Hue in degrees, plus how much a pixel counts: saturated and bright counts most. */
 function hueAndVividness([r, g, b]: Rgb): { hue: number; vivid: number } {
@@ -217,17 +221,17 @@ function hueAndVividness([r, g, b]: Rgb): { hue: number; vivid: number } {
  */
 export function coverColour(pixels: Rgb[]): Rgb | null {
   const bins = Array.from({ length: HUE_BINS }, () => ({ weight: 0, r: 0, g: 0, b: 0 }));
-  let totalVivid = 0;
+  let coloured = 0;
   for (const p of pixels) {
     const { hue, vivid } = hueAndVividness(p);
-    totalVivid += vivid;
+    if (vivid > VIVID_PIXEL) coloured++;
     const bin = bins[Math.floor(hue / (360 / HUE_BINS)) % HUE_BINS]!;
     bin.weight += vivid;
     bin.r += p[0] * vivid;
     bin.g += p[1] * vivid;
     bin.b += p[2] * vivid;
   }
-  if (pixels.length === 0 || totalVivid / pixels.length < MIN_VIVID) return null;
+  if (pixels.length === 0 || coloured / pixels.length < MIN_COLOURED_SHARE) return null;
 
   let best = bins[0]!;
   for (const bin of bins) if (bin.weight > best.weight) best = bin;
@@ -248,10 +252,16 @@ return ""`;
   return out.success ? out.stdout.toString().trim() : "";
 }
 
-/** Shrink the current track's cover to 32x32 pixels, or null if it has none. */
+/** Shrink any image file to 32x32 pixels. */
+function shrink(image: string, dir: string): Rgb[] | null {
+  const bmp = join(dir, "cover.bmp");
+  if (!Bun.spawnSync(["sips", "-z", "32", "32", "-s", "format", "bmp", image, "--out", bmp]).success) return null;
+  return bmpPixels(readFileSync(bmp));
+}
+
+/** Shrink Music.app's current cover to 32x32 pixels, or null if it has none. */
 function coverPixels(dir: string): Rgb[] | null {
   const art = join(dir, "cover");
-  const bmp = join(dir, "cover.bmp");
   const script = `
 tell application "Music"
   if (count of artworks of current track) is 0 then return "none"
@@ -264,26 +274,73 @@ close access f
 return "ok"`;
   const out = Bun.spawnSync(["osascript", "-e", script]);
   if (!out.success || out.stdout.toString().trim() !== "ok") return null;
-  if (!Bun.spawnSync(["sips", "-z", "32", "32", "-s", "format", "bmp", art, "--out", bmp]).success) return null;
-  return bmpPixels(readFileSync(bmp));
+  return shrink(art, dir);
+}
+
+const CIDER = "http://127.0.0.1:10767/api";
+
+/**
+ * What Cider is playing: a track id ("" when paused) and its cover URL.
+ * Null when Cider is closed or the token is missing, so Music.app is used instead.
+ * Throws on a rejected token, because silently falling back would hide it.
+ */
+async function ciderNowPlaying(token: string | undefined): Promise<{ track: string; artUrl: string } | null> {
+  if (!token) return null;
+  const headers = { apptoken: token };
+  let state: Response;
+  try {
+    state = await fetch(`${CIDER}/v2/playback/state`, { headers, signal: AbortSignal.timeout(1000) });
+  } catch {
+    return null; // Cider is not running
+  }
+  if (state.status === 401 || state.status === 403) {
+    throw new Error("Cider rejected $JUKEBOX_CIDER_TOKEN. Make a new one in Cider > Settings > Connectivity");
+  }
+  const playing = ((await state.json()) as { data?: { state?: string } }).data?.state === "playing";
+  if (!playing) return { track: "", artUrl: "" };
+
+  const now = (await (await fetch(`${CIDER}/v1/playback/now-playing`, { headers })).json()) as {
+    info?: { playParams?: { id?: string }; artwork?: { url?: string } };
+  };
+  const track = now.info?.playParams?.id ?? "";
+  // Apple serves any size: ask for a tiny one instead of the 600px default.
+  const artUrl = (now.info?.artwork?.url ?? "").replace("{w}x{h}", "64x64").replace(/\d+x\d+bb/, "64x64bb");
+  return { track, artUrl };
+}
+
+/** Download a cover URL and shrink it, or null if it will not load. */
+async function urlPixels(url: string, dir: string): Promise<Rgb[] | null> {
+  if (!url) return null;
+  try {
+    const res = await fetch(url, { signal: AbortSignal.timeout(5000) });
+    if (!res.ok) return null;
+    const art = join(dir, "cover-download");
+    await Bun.write(art, await res.arrayBuffer());
+    return shrink(art, dir);
+  } catch {
+    return null;
+  }
 }
 
 export async function syncAlbum(dev: Device): Promise<void> {
   const before = await snapshot(dev);
   const flag = stopSignal();
   const dir = mkdtempSync(join(tmpdir(), "lamp-album-"));
-  console.log("Following the album cover in Music.app. Ctrl-C to stop.");
+  const token = process.env.JUKEBOX_CIDER_TOKEN;
+  console.log("Following the album cover in Cider or Music.app. Ctrl-C to stop.");
 
   // Brightness is left alone: the cover picks the colour, you keep the dimmer.
   if (before.power !== "on") await dev.call("set_power", ["on", "smooth", 500]);
 
   let lastTrack = "";
   while (!flag.stopping) {
-    const track = playingTrack();
+    // Cider first when it is running, like juke; otherwise Music.app.
+    const cider = await ciderNowPlaying(token);
+    const track = cider ? cider.track : playingTrack();
     // Paused or stopped: keep the last colour rather than flickering back and forth.
     if (track !== "" && track !== lastTrack) {
       try {
-        const pixels = coverPixels(dir);
+        const pixels = cider ? await urlPixels(cider.artUrl, dir) : coverPixels(dir);
         const colour = pixels ? coverColour(pixels) : null;
         if (colour) {
           await dev.call("set_rgb", [screenToLamp(colour).rgb, "smooth", ALBUM_FADE_MS]);

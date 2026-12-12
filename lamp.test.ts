@@ -223,6 +223,9 @@ test("album cover picks its strongest hue, not the average of two", () => {
   const [r, g, b] = coverColour(cover)!;
   expect(r).toBeGreaterThan(200);
   expect(b).toBeLessThan(40);
+  // A small red subject on a black cover still counts as red.
+  const moth: [number, number, number][] = [...Array(4).fill([200, 20, 20]), ...Array(96).fill([5, 5, 5])];
+  expect(coverColour(moth)![0]).toBeGreaterThan(150);
   // A black-and-white cover has no colour to show.
   expect(coverColour([[0, 0, 0], [255, 255, 255], [128, 128, 128]])).toBeNull();
 });

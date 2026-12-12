@@ -33,7 +33,7 @@ Usage:
   lamp status          show current state
   lamp status --json   the same, as one JSON object
   lamp sync [display]  follow the screen's colour until Ctrl-C, then restore
-  lamp sync album      follow the playing album cover in Music.app, same restore
+  lamp sync album      follow the playing album cover (Cider or Music.app), same restore
 
 Scenes:
   lamp scene <name>            save the lamp's current state as <name>
