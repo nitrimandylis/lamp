@@ -113,25 +113,48 @@ function sampleScreen(dir: string, display: number | undefined): Rgb[] {
   return bmpPixels(readFileSync(bmp));
 }
 
-export async function sync(dev: Device, display: number | undefined): Promise<void> {
-  // Remember how the lamp was, so stopping sync puts it back exactly.
+type Before = { power: string; brightness: number; kelvin: number; rgb: number; temperatureMode: boolean };
+
+/** Remember how the lamp was, so stopping a sync puts it back exactly. */
+async function snapshot(dev: Device): Promise<Before> {
   const props = (await dev.call("get_prop", ["power", "bright", "ct", "rgb", "color_mode"])) as (string | number)[];
-  const before = {
+  return {
     power: String(props[0]),
     brightness: Number(props[1]),
     kelvin: Number(props[2]),
     rgb: Number(props[3]),
     temperatureMode: String(props[4]) === "2",
   };
+}
 
-  let stopping = false;
+async function restore(dev: Device, before: Before): Promise<void> {
+  console.log("\nPutting the lamp back.");
+  if (before.power !== "on") {
+    await dev.call("set_power", ["off", "smooth", 500]);
+  } else if (before.temperatureMode) {
+    await dev.call("set_ct_abx", [before.kelvin, "smooth", 500]);
+    await dev.call("set_bright", [before.brightness, "smooth", 500]);
+  } else {
+    await dev.call("set_rgb", [Math.max(1, before.rgb), "smooth", 500]);
+    await dev.call("set_bright", [before.brightness, "smooth", 500]);
+  }
+}
+
+/** Ctrl-C or a closed tab flips the flag; a second Ctrl-C while restoring just quits. */
+function stopSignal(): { stopping: boolean } {
+  const flag = { stopping: false };
   const stop = () => {
-    // A second Ctrl-C while restoring means "just quit".
-    if (stopping) process.exit(130);
-    stopping = true;
+    if (flag.stopping) process.exit(130);
+    flag.stopping = true;
   };
   process.on("SIGINT", stop);
-  process.on("SIGTERM", stop); // closing the terminal tab should restore too
+  process.on("SIGTERM", stop);
+  return flag;
+}
+
+export async function sync(dev: Device, display: number | undefined): Promise<void> {
+  const before = await snapshot(dev);
+  const flag = stopSignal();
 
   const dir = mkdtempSync(join(tmpdir(), "lamp-sync-"));
   console.log(`Syncing ${display === undefined ? "the main display" : `display ${display}`} to the lamp. Ctrl-C to stop.`);
@@ -139,7 +162,7 @@ export async function sync(dev: Device, display: number | undefined): Promise<vo
   if (before.power !== "on") await dev.call("set_power", ["on", "smooth", 500]);
 
   let last: { rgb: number; brightness: number } | null = null;
-  while (!stopping) {
+  while (!flag.stopping) {
     const started = Date.now();
     try {
       const next = screenToLamp(dominantColour(sampleScreen(dir, display)));
@@ -158,18 +181,127 @@ export async function sync(dev: Device, display: number | undefined): Promise<vo
       }
     }
     const wait = INTERVAL_MS - (Date.now() - started);
-    if (wait > 0 && !stopping) await Bun.sleep(wait);
+    if (wait > 0 && !flag.stopping) await Bun.sleep(wait);
   }
 
   rmSync(dir, { recursive: true, force: true });
-  console.log("\nPutting the lamp back.");
-  if (before.power !== "on") {
-    await dev.call("set_power", ["off", "smooth", 500]);
-  } else if (before.temperatureMode) {
-    await dev.call("set_ct_abx", [before.kelvin, "smooth", 500]);
-    await dev.call("set_bright", [before.brightness, "smooth", 500]);
-  } else {
-    await dev.call("set_rgb", [Math.max(1, before.rgb), "smooth", 500]);
-    await dev.call("set_bright", [before.brightness, "smooth", 500]);
+  await restore(dev, before);
+}
+
+// ---- lamp sync album: follow the album cover of what Music.app is playing ----
+
+const ALBUM_POLL_MS = 2000; // a song lasts minutes, so checking every 2 s is plenty
+const ALBUM_FADE_MS = 1500; // a slow fade feels like a scene change, not a flash
+const HUE_BINS = 12; // 30 degrees each: red, orange, yellow, ... wide enough to group shades
+const MIN_VIVID = 0.03; // measured: a b&w cover scored 0.001, a dark blue one 0.067
+
+/** Hue in degrees, plus how much a pixel counts: saturated and bright counts most. */
+function hueAndVividness([r, g, b]: Rgb): { hue: number; vivid: number } {
+  const max = Math.max(r, g, b);
+  const min = Math.min(r, g, b);
+  const vivid = max === 0 ? 0 : ((max - min) / max) * (max / 255);
+  if (max === min) return { hue: 0, vivid: 0 };
+  let hue: number;
+  if (max === r) hue = ((g - b) / (max - min)) % 6;
+  else if (max === g) hue = (b - r) / (max - min) + 2;
+  else hue = (r - g) / (max - min) + 4;
+  hue = hue * 60;
+  if (hue < 0) hue += 360;
+  return { hue, vivid };
+}
+
+/**
+ * The cover's strongest colour, or null for a black-and-white cover.
+ * Averaging a red-and-blue cover gives purple, which is on neither, so pixels
+ * are grouped by hue and only the heaviest group is averaged.
+ */
+export function coverColour(pixels: Rgb[]): Rgb | null {
+  const bins = Array.from({ length: HUE_BINS }, () => ({ weight: 0, r: 0, g: 0, b: 0 }));
+  let totalVivid = 0;
+  for (const p of pixels) {
+    const { hue, vivid } = hueAndVividness(p);
+    totalVivid += vivid;
+    const bin = bins[Math.floor(hue / (360 / HUE_BINS)) % HUE_BINS]!;
+    bin.weight += vivid;
+    bin.r += p[0] * vivid;
+    bin.g += p[1] * vivid;
+    bin.b += p[2] * vivid;
   }
+  if (pixels.length === 0 || totalVivid / pixels.length < MIN_VIVID) return null;
+
+  let best = bins[0]!;
+  for (const bin of bins) if (bin.weight > best.weight) best = bin;
+  return [best.r / best.weight, best.g / best.weight, best.b / best.weight];
+}
+
+/** The playing track's id, or "" when Music.app is closed, stopped or paused. */
+function playingTrack(): string {
+  // Checking "is running" first stops osascript from launching Music.app.
+  const script = `
+if application "Music" is running then
+  tell application "Music"
+    if player state is playing then return persistent ID of current track
+  end tell
+end if
+return ""`;
+  const out = Bun.spawnSync(["osascript", "-e", script]);
+  return out.success ? out.stdout.toString().trim() : "";
+}
+
+/** Shrink the current track's cover to 32x32 pixels, or null if it has none. */
+function coverPixels(dir: string): Rgb[] | null {
+  const art = join(dir, "cover");
+  const bmp = join(dir, "cover.bmp");
+  const script = `
+tell application "Music"
+  if (count of artworks of current track) is 0 then return "none"
+  set data_ to raw data of artwork 1 of current track
+end tell
+set f to open for access POSIX file "${art}" with write permission
+set eof f to 0
+write data_ to f
+close access f
+return "ok"`;
+  const out = Bun.spawnSync(["osascript", "-e", script]);
+  if (!out.success || out.stdout.toString().trim() !== "ok") return null;
+  if (!Bun.spawnSync(["sips", "-z", "32", "32", "-s", "format", "bmp", art, "--out", bmp]).success) return null;
+  return bmpPixels(readFileSync(bmp));
+}
+
+export async function syncAlbum(dev: Device): Promise<void> {
+  const before = await snapshot(dev);
+  const flag = stopSignal();
+  const dir = mkdtempSync(join(tmpdir(), "lamp-album-"));
+  console.log("Following the album cover in Music.app. Ctrl-C to stop.");
+
+  // Brightness is left alone: the cover picks the colour, you keep the dimmer.
+  if (before.power !== "on") await dev.call("set_power", ["on", "smooth", 500]);
+
+  let lastTrack = "";
+  while (!flag.stopping) {
+    const track = playingTrack();
+    // Paused or stopped: keep the last colour rather than flickering back and forth.
+    if (track !== "" && track !== lastTrack) {
+      try {
+        const pixels = coverPixels(dir);
+        const colour = pixels ? coverColour(pixels) : null;
+        if (colour) {
+          await dev.call("set_rgb", [screenToLamp(colour).rgb, "smooth", ALBUM_FADE_MS]);
+        } else {
+          await dev.call("set_ct_abx", [2700, "smooth", ALBUM_FADE_MS]); // grey or missing cover: warm white
+        }
+        lastTrack = track;
+      } catch (err) {
+        // A dropped packet leaves lastTrack unchanged, so the next poll retries.
+        if (!(err instanceof LampUnreachable)) {
+          rmSync(dir, { recursive: true, force: true });
+          throw err;
+        }
+      }
+    }
+    if (!flag.stopping) await Bun.sleep(ALBUM_POLL_MS);
+  }
+
+  rmSync(dir, { recursive: true, force: true });
+  await restore(dev, before);
 }

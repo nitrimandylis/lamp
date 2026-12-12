@@ -185,7 +185,7 @@ test("scene JSON keeps every key, nulling what the scene does not set", () => {
   });
 });
 
-import { bmpPixels, dominantColour, screenToLamp, changedEnough } from "./sync";
+import { bmpPixels, dominantColour, screenToLamp, changedEnough, coverColour } from "./sync";
 
 test("sync averages a BMP and maps it to a pure hue plus brightness", () => {
   // 2x1 top-down 24-bit BMP: one red pixel, one black pixel, row padded to 8 bytes.
@@ -211,4 +211,18 @@ test("sync averages a BMP and maps it to a pure hue plus brightness", () => {
   expect(screenToLamp([0, 0, 255]).brightness).toBe(100); // deep blue is not dim
   expect(changedEnough(lamp, lamp)).toBe(false);
   expect(changedEnough(null, lamp)).toBe(true);
+});
+
+test("album cover picks its strongest hue, not the average of two", () => {
+  // Mostly red with some blue: the answer is red, not purple.
+  const cover: [number, number, number][] = [
+    ...Array(6).fill([220, 30, 30]),
+    ...Array(3).fill([30, 30, 220]),
+    ...Array(3).fill([20, 20, 20]),
+  ];
+  const [r, g, b] = coverColour(cover)!;
+  expect(r).toBeGreaterThan(200);
+  expect(b).toBeLessThan(40);
+  // A black-and-white cover has no colour to show.
+  expect(coverColour([[0, 0, 0], [255, 255, 255], [128, 128, 128]])).toBeNull();
 });

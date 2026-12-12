@@ -62,6 +62,13 @@ as
 counts them) about three times a second, fading between samples. Runs in the
 foreground until interrupted, then restores the lamp's previous state. Needs
 Screen Recording permission for the terminal.
+.TP
+.B sync album
+Follow the album cover of the track playing in Music.app. Checks every two
+seconds and sends one colour fade per track change: the cover's strongest hue,
+or 2700K for a black-and-white cover. Brightness is left as it is. Pausing keeps
+the last colour. Restores the lamp on exit like
+.BR sync .
 .SH SCENES
 A scene is a named brightness together with a colour or a temperature, stored in
 the configuration file and applied with

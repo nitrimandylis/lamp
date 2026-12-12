@@ -72,6 +72,13 @@ the lamp follows the screen while a film plays. It is not the reconciler come
 back, because it runs in the foreground, only when typed, and puts the lamp back
 exactly as it was on exit. Nothing runs when nobody asked.
 
+`lamp sync album` (2026-12-12) is the same contract with a different colour
+source: the cover of whatever Music.app is playing, read over AppleScript, one
+packet per track change. Pixels are grouped by hue and the heaviest group wins,
+so a red-and-blue cover lights red, not purple. Black-and-white covers fall
+back to 2700K. Brightness is never touched. Cider is not read: its API token was
+stale and juke falls back to Music.app anyway.
+
 ## Not doing
 
 - Remote control from outside the network. That needs a home hub; same-Wi-Fi is
